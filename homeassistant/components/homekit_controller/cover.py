@@ -1,6 +1,7 @@
 """Support for Homekit covers."""
 
 from datetime import datetime
+import logging
 from typing import Any, override
 
 from aiohomekit.model.characteristics import CharacteristicsTypes
@@ -17,6 +18,7 @@ from homeassistant.components.cover import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
@@ -52,6 +54,19 @@ CURRENT_WINDOW_STATE_MAP = {
 # of travel in those gaps, for at most this many seconds.
 PENDING_MOVE_START_TIMEOUT = 10
 PENDING_MOVE_SETTLE_TIMEOUT = 3
+
+# LOCAL (not upstream): command coordination for Aqara accessories (Hub E1),
+# which ignore new targets while the motor runs; the Home app streams a target
+# every ~250 ms while its slider is dragged. Position commands are held until
+# none has arrived for COMMAND_HOLD_DEBOUNCE seconds (slider released) and the
+# cover is idle. A command arriving mid-move first stops the motor through the
+# same physical device's Matter cover, if there is one. COMMAND_HOLD_MAX caps
+# how long a command waits for the cover to become idle.
+COMMAND_HOLD_MANUFACTURERS = {"Aqara"}
+COMMAND_HOLD_DEBOUNCE = 0.6
+COMMAND_HOLD_MAX = 20
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -152,19 +167,176 @@ class HomeKitWindowCover(HomeKitEntity, CoverEntity):
     _last_position_state: str | None = None
     _last_target_position: int | None = None
     _move_start_position: int | None = None
+    _held_position: int | None = None
+    _held_direction_shown: CoverState | None = None
+    _sent_position: int | None = None
+    _held_released: bool = True
+    _cancel_hold_debounce: CALLBACK_TYPE | None = None
+    _cancel_hold_max: CALLBACK_TYPE | None = None
+    _stop_sent: bool = False
 
     @override
     async def async_will_remove_from_hass(self) -> None:
         """Cancel the pending move timer."""
         self._async_clear_pending_move()
+        for cancel in (self._cancel_hold_debounce, self._cancel_hold_max):
+            if cancel is not None:
+                cancel()
         await super().async_will_remove_from_hass()
 
     @callback
     @override
     def _async_write_ha_state(self) -> None:
         """Track pending moves before writing the state."""
+        if self._sent_position is not None and self._sent_position == (
+            self.service.value(CharacteristicsTypes.POSITION_TARGET)
+        ):
+            self._sent_position = None
         self._async_update_pending_move()
         super()._async_write_ha_state()
+        self._async_maybe_send_held()
+
+    @override
+    async def async_put_characteristics(self, characteristics: dict[str, Any]) -> None:
+        """Hold position commands for Aqara accessories (see COMMAND_HOLD_*)."""
+        if self._command_hold_enabled and set(characteristics) == {
+            CharacteristicsTypes.POSITION_TARGET
+        }:
+            await self._async_hold_position(
+                characteristics[CharacteristicsTypes.POSITION_TARGET]
+            )
+            return
+        await super().async_put_characteristics(characteristics)
+
+    @property
+    def _command_hold_enabled(self) -> bool:
+        """Return True for accessories that need command coordination."""
+        return (
+            self.accessory_info.value(CharacteristicsTypes.MANUFACTURER)
+            in COMMAND_HOLD_MANUFACTURERS
+        )
+
+    def _hardware_moving(self) -> bool:
+        """Return True while the motor runs or the position has not settled."""
+        state = CURRENT_WINDOW_STATE_MAP.get(
+            self.service.value(CharacteristicsTypes.POSITION_STATE)
+        )
+        return (
+            state in (CoverState.OPENING, CoverState.CLOSING)
+            or self._pending_move is not None
+            or self._sent_position is not None
+        )
+
+    def _direction_to(self, position: int | None) -> CoverState | None:
+        """Return the direction from the current position to position."""
+        current = self.service.value(CharacteristicsTypes.POSITION_CURRENT)
+        if position is None or current is None or position == current:
+            return None
+        return CoverState.OPENING if position > current else CoverState.CLOSING
+
+    def _local_direction(self) -> CoverState | None:
+        """Return the direction of a sent or held command, if any."""
+        if self._sent_position is not None:
+            return self._direction_to(self._sent_position)
+        if self._held_position is not None:
+            # Frozen while dragging so it does not flip each time the finger
+            # crosses the current position; recomputed on release.
+            return self._held_direction_shown
+        return None
+
+    @callback
+    def _async_hold_released(self, _now: datetime) -> None:
+        """No new command for a while: the slider was released."""
+        self._cancel_hold_debounce = None
+        self._held_released = True
+        self._held_direction_shown = self._direction_to(self._held_position)
+        _LOGGER.debug(
+            "%s: slider released at %s (moving=%s)",
+            self.entity_id,
+            self._held_position,
+            self._hardware_moving(),
+        )
+        self._async_maybe_send_held()
+        self.async_write_ha_state()
+
+    @callback
+    def _async_hold_expired(self, _now: datetime) -> None:
+        """Send a held command even if the cover never reported idle."""
+        self._cancel_hold_max = None
+        _LOGGER.debug("%s: held command expired, sending anyway", self.entity_id)
+        self._async_send_held()
+
+    @callback
+    def _async_maybe_send_held(self) -> None:
+        """Send the held command once released and idle."""
+        if (
+            self._held_position is None
+            or not self._held_released
+            or self._hardware_moving()
+        ):
+            return
+        self._async_send_held()
+
+    @callback
+    def _async_send_held(self) -> None:
+        """Send the held command now."""
+        if self._held_position is None:
+            return
+        position = self._held_position
+        self._held_position = None
+        self._held_direction_shown = None
+        self._stop_sent = False
+        _LOGGER.debug("%s: sending held target %s", self.entity_id, position)
+        if self._cancel_hold_max is not None:
+            self._cancel_hold_max()
+            self._cancel_hold_max = None
+        if position == self.service.value(CharacteristicsTypes.POSITION_CURRENT):
+            self.async_write_ha_state()
+            return
+        # Report the move straight away, until the accessory echoes the target.
+        self._sent_position = position
+        self.hass.async_create_task(self._async_put_target(position), eager_start=True)
+
+    async def _async_put_target(self, position: int) -> None:
+        """Write the target; forget the sent position if the write fails."""
+        try:
+            await super().async_put_characteristics(
+                {CharacteristicsTypes.POSITION_TARGET: position}
+            )
+        except Exception:
+            self._sent_position = None
+            self.async_write_ha_state()
+            raise
+
+    def _stop_twin_entity_id(self) -> str | None:
+        """Return an available cover of the same physical device that can stop."""
+        if self.registry_entry is None or self.registry_entry.device_id is None:
+            return None
+        dev_reg = dr.async_get(self.hass)
+        device = dev_reg.async_get(self.registry_entry.device_id)
+        serial = getattr(device, "serial_number", None)
+        if not serial:
+            return None
+        for entry in er.async_get(self.hass).entities.values():
+            if (
+                entry.domain != "cover"
+                or entry.platform == "homekit_controller"
+                or entry.device_id is None
+                or entry.disabled_by is not None
+            ):
+                continue
+            other = dev_reg.async_get(entry.device_id)
+            if getattr(other, "serial_number", None) != serial:
+                continue
+            state = self.hass.states.get(entry.entity_id)
+            if (
+                state is not None
+                and state.state != "unavailable"
+                and state.attributes.get("supported_features", 0)
+                & CoverEntityFeature.STOP
+            ):
+                return entry.entity_id
+        return None
 
     @callback
     def _async_update_pending_move(self) -> None:
@@ -302,7 +474,9 @@ class HomeKitWindowCover(HomeKitEntity, CoverEntity):
         """Return if the cover is closing or not."""
         value = self.service.value(CharacteristicsTypes.POSITION_STATE)
         state = CURRENT_WINDOW_STATE_MAP[value]
-        return CoverState.CLOSING in (state, self._pending_move)
+        if state in (CoverState.OPENING, CoverState.CLOSING) or self._pending_move:
+            return CoverState.CLOSING in (state, self._pending_move)
+        return self._local_direction() == CoverState.CLOSING
 
     @property
     @override
@@ -310,7 +484,9 @@ class HomeKitWindowCover(HomeKitEntity, CoverEntity):
         """Return if the cover is opening or not."""
         value = self.service.value(CharacteristicsTypes.POSITION_STATE)
         state = CURRENT_WINDOW_STATE_MAP[value]
-        return CoverState.OPENING in (state, self._pending_move)
+        if state in (CoverState.OPENING, CoverState.CLOSING) or self._pending_move:
+            return CoverState.OPENING in (state, self._pending_move)
+        return self._local_direction() == CoverState.OPENING
 
     @property
     def is_horizontal_tilt(self) -> bool:
@@ -380,6 +556,37 @@ class HomeKitWindowCover(HomeKitEntity, CoverEntity):
         await self.async_put_characteristics(
             {CharacteristicsTypes.POSITION_TARGET: position}
         )
+
+    async def _async_hold_position(self, position: int) -> None:
+        """Hold a position command until released and idle."""
+        if self._held_position is None:
+            self._held_direction_shown = self._direction_to(position)
+        self._held_position = position
+        self._held_released = False
+        _LOGGER.debug(
+            "%s: holding target %s (moving=%s)",
+            self.entity_id,
+            position,
+            self._hardware_moving(),
+        )
+        if self._cancel_hold_debounce is not None:
+            self._cancel_hold_debounce()
+        self._cancel_hold_debounce = async_call_later(
+            self.hass, COMMAND_HOLD_DEBOUNCE, self._async_hold_released
+        )
+        if self._cancel_hold_max is None:
+            self._cancel_hold_max = async_call_later(
+                self.hass, COMMAND_HOLD_MAX, self._async_hold_expired
+            )
+        if self._hardware_moving() and not self._stop_sent:
+            self._stop_sent = True
+            twin = self._stop_twin_entity_id()
+            _LOGGER.debug("%s: stopping mid-move via %s", self.entity_id, twin)
+            if twin is not None:
+                await self.hass.services.async_call(
+                    "cover", "stop_cover", {"entity_id": twin}, blocking=False
+                )
+        self.async_write_ha_state()
 
     @override
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
