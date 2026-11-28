@@ -6,11 +6,15 @@ from aiohomekit.model import Accessory
 from aiohomekit.model.characteristics import CharacteristicsTypes
 from aiohomekit.model.services import Service, ServicesTypes
 
+from homeassistant.components.homekit_controller.cover import (
+    PENDING_MOVE_SETTLE_TIMEOUT,
+    PENDING_MOVE_START_TIMEOUT,
+)
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from .common import setup_test_component
+from .common import setup_test_component, time_changed
 
 
 def create_window_covering_service(accessory: Accessory) -> Service:
@@ -622,3 +626,117 @@ async def test_migrate_unique_id(
         entity_registry.async_get(cover_entry.entity_id).unique_id
         == f"00:00:00:00:00:00_{aid}_8"
     )
+
+
+async def test_window_cover_reports_move_while_position_lags(
+    hass: HomeAssistant, get_next_aid: Callable[[], int]
+) -> None:
+    """Test a cover that reports stopped before starting and before CurrentPosition."""
+    helper = await setup_test_component(
+        hass, get_next_aid(), create_window_covering_service
+    )
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    assert state.state == "closed"
+
+    # New target, but the motor has not started yet.
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_TARGET: 30}
+    )
+    assert state.state == "opening"
+
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 1}
+    )
+    assert state.state == "opening"
+
+    # Stopped, but CurrentPosition has not caught up yet.
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    assert state.state == "opening"
+
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_CURRENT: 30}
+    )
+    assert state.state == "open"
+    assert state.attributes["current_position"] == 30
+
+    # The same on the way down.
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_TARGET: 0}
+    )
+    assert state.state == "closing"
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 0}
+    )
+    assert state.state == "closing"
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    assert state.state == "closing"
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_CURRENT: 0}
+    )
+    assert state.state == "closed"
+
+
+async def test_window_cover_pending_move_expires(
+    hass: HomeAssistant, get_next_aid: Callable[[], int]
+) -> None:
+    """Test a pending move is dropped if the accessory never confirms it."""
+    helper = await setup_test_component(
+        hass, get_next_aid(), create_window_covering_service
+    )
+    await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+
+    # A target the accessory never starts moving to.
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_TARGET: 30}
+    )
+    assert state.state == "opening"
+    await time_changed(hass, PENDING_MOVE_START_TIMEOUT + 1)
+    assert hass.states.get(helper.entity_id).state == "closed"
+
+    # A stop whose CurrentPosition never arrives.
+    await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 1}
+    )
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    assert state.state == "opening"
+    await time_changed(hass, PENDING_MOVE_SETTLE_TIMEOUT + 1)
+    assert hass.states.get(helper.entity_id).state == "closed"
+
+
+async def test_window_cover_stopped_short_of_target(
+    hass: HomeAssistant, get_next_aid: Callable[[], int]
+) -> None:
+    """Test a cover that reports its position while moving and stops short."""
+    helper = await setup_test_component(
+        hass, get_next_aid(), create_window_covering_service
+    )
+    await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_TARGET: 80}
+    )
+    await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 1}
+    )
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_CURRENT: 40}
+    )
+    assert state.state == "opening"
+
+    # Stopped at 40 (obstruction, hold): CurrentPosition is up to date.
+    state = await helper.async_update(
+        ServicesTypes.WINDOW_COVERING, {CharacteristicsTypes.POSITION_STATE: 2}
+    )
+    assert state.state == "open"
+    assert state.attributes["current_position"] == 40
